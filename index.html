@@ -1,0 +1,403 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  ARENA_R,
+  ARROW_LEN,
+  BEAR_R,
+  WAVE_WARN,
+  arrowsPerSecond,
+  createGame,
+  step,
+  type Arrow,
+  type Game,
+  type Input,
+  type WaveDir,
+} from "@/game/engine";
+
+type Status = "ready" | "playing" | "over";
+type Dir = keyof Input;
+
+const KEYS: Record<string, Dir> = {
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+};
+const BEST_KEY = "bear-dodge-best";
+const VIEW = ARENA_R + 16; // half-size of the drawn area in game units
+
+interface Palette {
+  arena: string;
+  line: string;
+  ink: string;
+  arrow: string;
+  wave: string;
+  bear: string;
+  bearLight: string;
+}
+
+function readPalette(el: HTMLElement): Palette {
+  const cs = getComputedStyle(el);
+  const v = (n: string) => cs.getPropertyValue(n).trim();
+  return {
+    arena: v("--arena"),
+    line: v("--arena-line"),
+    ink: v("--arena-ink"),
+    arrow: v("--arrow"),
+    wave: v("--arrow-wave"),
+    bear: v("--bear"),
+    bearLight: v("--bear-light"),
+  };
+}
+
+function drawArrow(ctx: CanvasRenderingContext2D, a: Arrow, p: Palette) {
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.rotate(Math.atan2(a.dy, a.dx));
+  const c = a.wave ? p.wave : p.arrow;
+  ctx.strokeStyle = c;
+  ctx.fillStyle = c;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-ARROW_LEN, 0);
+  ctx.lineTo(-8, 0);
+  ctx.stroke();
+  // head
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-12, -6);
+  ctx.lineTo(-9, 0);
+  ctx.lineTo(-12, 6);
+  ctx.closePath();
+  ctx.fill();
+  // fletching
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (const o of [0, 5]) {
+    ctx.moveTo(-ARROW_LEN + o + 5, 0);
+    ctx.lineTo(-ARROW_LEN + o - 2, -5);
+    ctx.moveTo(-ARROW_LEN + o + 5, 0);
+    ctx.lineTo(-ARROW_LEN + o - 2, 5);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBear(ctx: CanvasRenderingContext2D, g: Game, p: Palette) {
+  const r = BEAR_R;
+  ctx.save();
+  ctx.translate(g.bx, g.by);
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.15)";
+  ctx.beginPath();
+  ctx.ellipse(0, r * 0.95, r * 0.8, r * 0.22, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.scale(g.facing, 1);
+  // ears
+  for (const s of [-1, 1]) {
+    ctx.fillStyle = p.bear;
+    ctx.beginPath();
+    ctx.arc(s * r * 0.68, -r * 0.68, r * 0.34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = p.bearLight;
+    ctx.beginPath();
+    ctx.arc(s * r * 0.68, -r * 0.68, r * 0.17, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // head
+  ctx.fillStyle = p.bear;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.92, 0, Math.PI * 2);
+  ctx.fill();
+  // snout
+  ctx.fillStyle = p.bearLight;
+  ctx.beginPath();
+  ctx.ellipse(r * 0.08, r * 0.3, r * 0.42, r * 0.32, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = p.ink;
+  ctx.beginPath();
+  ctx.ellipse(r * 0.08, r * 0.17, r * 0.15, r * 0.1, 0, 0, Math.PI * 2);
+  ctx.fill();
+  if (g.alive) {
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.arc(s * r * 0.36 + r * 0.06, -r * 0.2, r * 0.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.strokeStyle = p.ink;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (const s of [-1, 1]) {
+      const ex = s * r * 0.36 + r * 0.06;
+      const ey = -r * 0.2;
+      ctx.moveTo(ex - 3, ey - 3);
+      ctx.lineTo(ex + 3, ey + 3);
+      ctx.moveTo(ex + 3, ey - 3);
+      ctx.lineTo(ex - 3, ey + 3);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+const WARN_ANGLE: Record<WaveDir, number> = {
+  down: -Math.PI / 2,
+  up: Math.PI / 2,
+  right: Math.PI,
+  left: 0,
+};
+
+function draw(canvas: HTMLCanvasElement, g: Game, p: Palette) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const size = canvas.width;
+  const k = size / (VIEW * 2);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, size, size);
+  ctx.setTransform(k, 0, 0, k, size / 2, size / 2);
+
+  // arena
+  ctx.fillStyle = p.arena;
+  ctx.beginPath();
+  ctx.arc(0, 0, ARENA_R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.save();
+  ctx.clip();
+  ctx.strokeStyle = p.line;
+  ctx.globalAlpha = 0.18;
+  ctx.lineWidth = 1.5;
+  for (const rr of [ARENA_R * 0.33, ARENA_R * 0.66]) {
+    ctx.beginPath();
+    ctx.arc(0, 0, rr, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  for (const a of g.arrows) drawArrow(ctx, a, p);
+  drawBear(ctx, g, p);
+  ctx.restore();
+
+  // rim
+  ctx.strokeStyle = p.line;
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(0, 0, ARENA_R, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // wave warning on the side the wave comes from
+  const until = g.nextWave - g.t;
+  if (g.alive && until > 0 && until <= WAVE_WARN) {
+    const ang = WARN_ANGLE[g.nextWaveDir];
+    ctx.strokeStyle = p.wave;
+    ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(g.t * 14));
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(0, 0, ARENA_R + 3, ang - 0.7, ang + 0.7);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+export function BearGame() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timeRef = useRef<HTMLSpanElement>(null);
+  const rateRef = useRef<HTMLSpanElement>(null);
+  const gameRef = useRef<Game | null>(null);
+  const paletteRef = useRef<Palette | null>(null);
+  const inputRef = useRef<Input>({ up: false, down: false, left: false, right: false });
+  const [status, setStatus] = useState<Status>("ready");
+  const [score, setScore] = useState(0);
+  const [best, setBest] = useState(0);
+  const [newBest, setNewBest] = useState(false);
+
+  const redraw = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    paletteRef.current ??= readPalette(c);
+    gameRef.current ??= createGame();
+    draw(c, gameRef.current, paletteRef.current);
+  }, []);
+
+  const start = useCallback(() => {
+    inputRef.current = { up: false, down: false, left: false, right: false };
+    gameRef.current = createGame();
+    setNewBest(false);
+    setStatus("playing");
+  }, []);
+
+  // best score + canvas sizing
+  useEffect(() => {
+    const saved = Number(window.localStorage.getItem(BEST_KEY));
+    if (Number.isFinite(saved) && saved > 0) setBest(saved);
+    const c = canvasRef.current;
+    if (!c) return;
+    const resize = () => {
+      const px = Math.round(c.clientWidth * Math.min(window.devicePixelRatio || 1, 2));
+      if (px > 0 && c.width !== px) {
+        c.width = px;
+        c.height = px;
+      }
+      redraw();
+    };
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(c);
+    return () => ro.disconnect();
+  }, [redraw]);
+
+  // keyboard
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent, down: boolean) => {
+      const dir = KEYS[e.key];
+      if (dir) {
+        e.preventDefault();
+        inputRef.current[dir] = down;
+        return;
+      }
+      if (down && !e.repeat && (e.key === " " || e.key === "Enter") && status !== "playing") {
+        e.preventDefault();
+        start();
+      }
+    };
+    const kd = (e: KeyboardEvent) => onKey(e, true);
+    const ku = (e: KeyboardEvent) => onKey(e, false);
+    const blur = () => {
+      inputRef.current = { up: false, down: false, left: false, right: false };
+    };
+    window.addEventListener("keydown", kd);
+    window.addEventListener("keyup", ku);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", kd);
+      window.removeEventListener("keyup", ku);
+      window.removeEventListener("blur", blur);
+    };
+  }, [status, start]);
+
+  // game loop
+  useEffect(() => {
+    if (status !== "playing") return;
+    const g = gameRef.current;
+    if (!g) return;
+    let raf = 0;
+    let last = performance.now();
+    const frame = (now: number) => {
+      let dt = Math.min((now - last) / 1000, 0.1);
+      last = now;
+      // small fixed steps so fast arrows never skip over the bear
+      while (dt > 0 && g.alive) {
+        const h = Math.min(dt, 1 / 120);
+        step(g, h, inputRef.current);
+        dt -= h;
+      }
+      redraw();
+      if (timeRef.current) timeRef.current.textContent = (Math.floor(g.t * 10) / 10).toFixed(1);
+      if (rateRef.current) rateRef.current.textContent = String(arrowsPerSecond(g.t));
+      if (!g.alive) {
+        const final = Math.floor(g.t * 10) / 10;
+        setScore(final);
+        setBest((b) => {
+          if (final > b) {
+            window.localStorage.setItem(BEST_KEY, String(final));
+            setNewBest(true);
+            return final;
+          }
+          return b;
+        });
+        setStatus("over");
+        return;
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [status, redraw]);
+
+  const pad = (dir: Dir, label: string, glyph: string, cls: string) => (
+    <button
+      type="button"
+      aria-label={label}
+      className={`${cls} flex size-14 touch-none items-center justify-center rounded-xl border border-border bg-card text-xl text-foreground select-none active:bg-primary active:text-primary-foreground`}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        inputRef.current[dir] = true;
+      }}
+      onPointerUp={() => (inputRef.current[dir] = false)}
+      onPointerLeave={() => (inputRef.current[dir] = false)}
+      onPointerCancel={() => (inputRef.current[dir] = false)}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {glyph}
+    </button>
+  );
+
+  return (
+    <div className="flex w-full flex-col items-center gap-4">
+      <div className="flex w-[min(92vw,calc(100dvh-13rem))] items-end justify-between gap-4">
+        <div>
+          <div className="text-xs text-muted-foreground">생존 시간</div>
+          <div className="font-display text-4xl leading-none text-primary tabular-nums">
+            <span ref={timeRef} data-testid="time">
+              0.0
+            </span>
+            <span className="ml-1 text-lg">초</span>
+          </div>
+        </div>
+        <div className="text-right text-sm text-muted-foreground">
+          <div>
+            초당 화살 <span ref={rateRef} className="text-foreground">1</span>개
+          </div>
+          <div>
+            최고 기록 <span className="text-foreground tabular-nums">{best.toFixed(1)}</span>초
+          </div>
+        </div>
+      </div>
+
+      <div className="relative aspect-square w-[min(92vw,calc(100dvh-13rem))]">
+        <canvas ref={canvasRef} className="size-full" aria-label="게임 화면" />
+        {status !== "playing" && (
+          <div className="absolute inset-0 flex items-center justify-center">
+            <div className="w-[min(80%,22rem)] rounded-2xl border border-border bg-card/95 p-6 text-center shadow-xl">
+              {status === "over" ? (
+                <>
+                  <h2 className="font-display text-3xl text-arrow-wave">화살에 맞았다!</h2>
+                  <p className="mt-3 text-lg">
+                    <span className="font-display text-4xl text-primary tabular-nums">
+                      {score.toFixed(1)}
+                    </span>
+                    초 생존
+                  </p>
+                  {newBest && <p className="mt-1 text-sm text-primary">최고 기록 달성!</p>}
+                </>
+              ) : (
+                <>
+                  <h2 className="font-display text-3xl text-primary">준비됐나, 곰?</h2>
+                  <p className="mt-3 text-sm text-muted-foreground">
+                    방향키 ↑ ↓ ← → 로 곰을 움직여 화살을 피하세요. 10초마다 붉은 화살 다섯 대가
+                    한꺼번에 날아옵니다.
+                  </p>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={start}
+                className="mt-5 w-full rounded-xl bg-primary px-4 py-3 font-display text-xl text-primary-foreground transition-transform hover:scale-[1.02] active:scale-95"
+              >
+                {status === "over" ? "다시 도전" : "시작"}
+              </button>
+              <p className="mt-2 text-xs text-muted-foreground">스페이스 또는 엔터</p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="hidden grid-cols-3 gap-2 [@media(pointer:coarse)]:grid">
+        {pad("up", "위", "▲", "col-start-2")}
+        {pad("left", "왼쪽", "◀", "col-start-1 row-start-2")}
+        {pad("down", "아래", "▼", "col-start-2 row-start-2")}
+        {pad("right", "오른쪽", "▶", "col-start-3 row-start-2")}
+      </div>
+    </div>
+  );
+}
